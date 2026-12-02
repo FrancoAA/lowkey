@@ -639,51 +639,141 @@ not part of the meeting: {}",
     )
 }
 
-/// One part of a long meeting: under this, the transcript and the notes fit in `CONTEXT`
-/// with room to write.
+/// One part of a long meeting for a model in the cloud: under this, the transcript and the notes
+/// fit in a context of 64K.
 const PART_CHARS: usize = 150_000;
-/// At most this many parts (about 12 hours of meeting): a longer one is refused.
-const MAX_PARTS: usize = 6;
+/// One part for a small local model (the built-in one, your own server): the transcript's
+/// characters, about 25 minutes. With a whole hour the 4B model stopped early (the last 15-25
+/// minutes had no notes) or looped: bench/summary/results.md, "Loops in long meetings".
+const LOCAL_PART_CHARS: usize = 20_000;
+/// A longer meeting is refused (about 12 hours).
+const MAX_NOTES_CHARS: usize = 900_000;
+/// A part whose transcript is shorter than this is not cut again.
+const MIN_RETRY_CHARS: usize = 6_000;
+
+/// The built-in model or your own server: measured with small models.
+fn is_local(engine: &Engine) -> bool {
+    match engine {
+        Engine::Builtin { .. } => true,
+        Engine::Server { access } => access.provider.id == crate::providers::CUSTOM,
+    }
+}
 
 /// Write the notes for `input` (the meeting as Markdown, see meeting::model_input). `on_text`
 /// gets the text so far, as it grows. `progress` reports the built-in model's first download.
-/// A meeting too long for one pass is written in parts, and the parts' notes are then merged.
+/// A long meeting is written in parts, and the parts' notes are then joined.
 pub fn write_notes(engine: &Engine, input: &str, spec: &NotesSpec, progress: ProgressFn, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> anyhow::Result<String> {
-    let parts = split_meeting(input, PART_CHARS);
-    anyhow::ensure!(parts.len() <= MAX_PARTS, "this meeting is too long for notes (over about twelve hours)");
+    anyhow::ensure!(input.chars().count() <= MAX_NOTES_CHARS, "this meeting is too long for notes (over about twelve hours)");
+    let local = is_local(engine);
+    let max = if local { (LOCAL_PART_CHARS + cut_head(input).0.chars().count()).min(PART_CHARS) } else { PART_CHARS };
+    let parts = split_meeting(input, max);
     let system = notes_system(spec);
+    let reminder = if local { reminder(spec) } else { String::new() };
     let text = if parts.len() == 1 {
-        write_part(engine, &system, input, progress, on_text, cancel)?
+        write_part(engine, &system, input, &reminder, progress, on_text, cancel)?
     } else {
-        let mut done = String::new();
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut stopped = "";
         for (i, part) in parts.iter().enumerate() {
-            let head = format!("_Part {} of {}…_\n\n", i + 1, parts.len());
-            let mut show = |t: &str| on_text(&format!("{done}{head}{t}"));
-            let n = write_part(engine, &system, part, progress, &mut show, cancel)?;
-            done += &format!("{head}{}\n\n", n.trim_end_matches(CUT_NOTE));
-            notes.push(n.trim_end_matches(CUT_NOTE).to_string());
+            let done = join_parts(&notes);
+            let head = format!("{done}{}_Part {} of {}…_\n\n", if done.is_empty() { "" } else { "\n\n" }, i + 1, parts.len());
+            let mut show = |t: &str| on_text(&format!("{head}{t}"));
+            let n = if i == 0 {
+                write_part(engine, &system, part, &reminder, &mut *progress, &mut show, cancel)?
+            } else {
+                // The earlier parts stay on the page while the model reads this one.
+                show("");
+                write_part(engine, &system, part, &reminder, &mut |_, _, _| {}, &mut show, cancel)?
+            };
+            let (n, note) = split_note(&n);
+            stopped = if stopped.is_empty() { note } else { stopped };
+            notes.push(n.to_string());
         }
-        merge_parts(engine, spec, &notes, progress, on_text, cancel)?
+        let joined = join_parts(&notes);
+        // The topics are joined by code: the 4B model gave every section and bullet back as they
+        // were, and took a minute for it. Other instructions than the app's can ask for something
+        // of the whole meeting ("three bullets"), and a cloud model merges well: these get a pass.
+        let text = if local && spec.prompt.trim().is_empty() && spec.instruction.trim().is_empty() {
+            joined
+        } else {
+            on_text(&joined);
+            let merged = merge_parts(engine, spec, &notes, &reminder, &mut |_, _, _| {}, &mut |_| {}, cancel)?;
+            // A merge that failed half way would lose points that are there.
+            if split_note(&merged).1.is_empty() { merged } else { joined }
+        };
+        text + stopped
     };
-    let fix = |t: &str| without_copies(&in_meeting_order(t), &spec.mine);
-    Ok(match text.strip_suffix(CUT_NOTE) {
-        Some(notes) => fix(notes) + CUT_NOTE,
-        None => fix(&text),
-    })
+    let (text, note) = split_note(&text);
+    Ok(without_copies(&in_meeting_order(&without_repeats(&without_example_time(text, input))), &spec.mine) + note)
 }
 
-fn write_part(engine: &Engine, system: &str, input: &str, progress: ProgressFn, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> anyhow::Result<String> {
-    let messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": input})];
+/// The end of what a small local model reads. After a long transcript it no longer follows the
+/// instructions in front of it: it retold the meeting line by line, or wrote the same bullet up to
+/// the token limit. With this after the transcript, neither happened again in seven meetings
+/// (bench/summary/results.md, "Loops in long meetings").
+fn reminder(spec: &NotesSpec) -> String {
+    let own = !spec.prompt.trim().is_empty();
+    let i: String = spec.instruction.trim().chars().take(MAX_INSTRUCTION).collect();
+    let mut s = String::from("\n---\nThat was the whole transcript. Now write ");
+    s += if own { "what the instructions at the start ask for" } else { "the meeting notes" };
+    // An instruction can ask for another language ("in English").
+    if i.is_empty() {
+        s += &format!(" in {}", spec.lang);
+    }
+    s += if own {
+        ". Write each point once."
+    } else {
+        ", with the rules above: a \"## \" section for each topic, and under it only the points that matter (decisions, \
+facts, figures, tasks), each with its time. Sum up: one bullet covers a whole exchange, never one line. Do not retell who \
+said what."
+    };
+    if !i.is_empty() {
+        s += &format!(" The instruction for this rewrite comes first: {}", serde_json::to_string(&i).unwrap_or_default());
+    }
+    s
+}
+
+/// One part of the meeting. A local model that looped or ran into the length limit all the same
+/// reads the part again in two halves, and a half that fails in halves again: a shorter text
+/// goes better.
+fn write_part(engine: &Engine, system: &str, input: &str, reminder: &str, progress: ProgressFn, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> anyhow::Result<String> {
+    let text = write_once(engine, system, input, reminder, &mut *progress, on_text, cancel)?;
+    if !is_local(engine) || split_note(&text).1.is_empty() {
+        return Ok(text);
+    }
+    let (head, transcript) = cut_head(input);
+    let chars = transcript.chars().count();
+    let halves = split_meeting(input, head.chars().count() + 64 + chars * 3 / 5);
+    // One piece: typed notes so long that split_meeting keeps a quarter of them for the transcript.
+    if chars < MIN_RETRY_CHARS || halves.len() < 2 {
+        return Ok(text);
+    }
+    eprintln!("  AI notes: the model looped or wrote too much; this part again, in two halves");
+    let (mut notes, mut stopped) = (Vec::new(), "");
+    for half in halves {
+        let done = join_parts(&notes);
+        let gap = if done.is_empty() { "" } else { "\n\n" };
+        let mut show = |t: &str| on_text(&format!("{done}{gap}{t}"));
+        show("");
+        let n = write_part(engine, system, &half, reminder, &mut |_, _, _| {}, &mut show, cancel)?;
+        let (n, note) = split_note(&n);
+        stopped = if stopped.is_empty() { note } else { stopped };
+        notes.push(n.to_string());
+    }
+    Ok(join_parts(&notes) + stopped)
+}
+
+fn write_once(engine: &Engine, system: &str, input: &str, reminder: &str, progress: ProgressFn, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> anyhow::Result<String> {
+    let messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": format!("{input}{reminder}")})];
     // Temperature 0: at 0.2 the 4B model gave the recorder's own task to someone else in half
     // of the runs (bench/summary/results.md, "Notes by topic"). 3000 tokens: the times make the
-    // notes about a third longer; it still fits in `CONTEXT` after `PART_CHARS`.
+    // notes about a third longer.
     complete(engine, messages, 3000, 0.0, progress, on_text, cancel)
 }
 
 /// The parts' notes become the notes of the whole meeting: the topics that came back in more
 /// than one part become one section. The times stay, so `in_meeting_order` can sort them.
-fn merge_parts(engine: &Engine, spec: &NotesSpec, notes: &[String], progress: ProgressFn, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> anyhow::Result<String> {
+fn merge_parts(engine: &Engine, spec: &NotesSpec, notes: &[String], reminder: &str, progress: ProgressFn, on_text: &mut dyn FnMut(&str), cancel: &AtomicBool) -> anyhow::Result<String> {
     let system = format!(
         "{}\n\nThe meeting was long, so its notes were written in parts. Below are the notes of each part, in order. \
 Merge them into the notes of the whole meeting, with the rules above: one section for each topic (a topic in more \
@@ -691,23 +781,68 @@ than one part becomes one section), every bullet with its time, nothing added an
         notes_system(spec)
     );
     let input: String = notes.iter().enumerate().map(|(i, n)| format!("<part n=\"{}\">\n{}\n</part>\n\n", i + 1, n.trim())).collect();
-    let messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": input})];
+    let reminder = reminder.replace("That was the whole transcript.", "Those were the notes of all the parts.");
+    let messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": input + &reminder})];
     complete(engine, messages, 4000, 0.0, progress, on_text, cancel)
 }
 
+/// The parts' notes one after the other; sections with the same title become one.
+fn join_parts(notes: &[String]) -> String {
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    for n in notes {
+        // Text before a part's first heading stays apart from the last part's section.
+        let mut at = None;
+        for line in n.trim().lines() {
+            let title = line.strip_prefix("## ").map(|t| t.trim().to_lowercase());
+            if let Some(t) = title {
+                at = Some(sections.iter().position(|(have, _)| *have == t).unwrap_or_else(|| {
+                    sections.push((t, vec![line]));
+                    sections.len() - 1
+                }));
+                continue;
+            }
+            let i = *at.get_or_insert_with(|| {
+                sections.push((String::new(), Vec::new()));
+                sections.len() - 1
+            });
+            sections[i].1.push(line);
+        }
+        // No blank line between a section's bullets when the next part adds to it.
+        for (_, lines) in &mut sections {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+        }
+    }
+    sections.iter().filter(|(_, l)| !l.is_empty()).map(|(_, l)| l.join("\n")).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The meeting before its transcript (the title, the duration, your notes), and the transcript.
+fn cut_head(input: &str) -> (&str, &str) {
+    // "## Transcript", or "## Transcript (part 2 of 3)" of a part that is cut again.
+    static HEADING: OnceLock<regex::Regex> = OnceLock::new();
+    let re = HEADING.get_or_init(|| regex::Regex::new(r"\n## Transcript(?: \(part \d+ of \d+\))?\n").expect("heading"));
+    match re.find(input) {
+        Some(m) => (&input[..m.start()], &input[m.end()..]),
+        None => ("", input),
+    }
+}
+
 /// The meeting (meeting::model_input: a title, the duration, your notes, then "## Transcript"
-/// with one paragraph per turn) in parts of at most `max` characters, cut only between
-/// paragraphs. Each part has the title and your notes, and says which part it is.
+/// with one paragraph per turn) in parts of at most `max` characters, about as long as each
+/// other, cut only between paragraphs. Each part has the title and your notes, and says which
+/// part it is.
 pub fn split_meeting(input: &str, max: usize) -> Vec<String> {
     if input.chars().count() <= max {
         return vec![input.to_string()];
     }
-    let (head, transcript) = match input.find("\n## Transcript\n") {
-        Some(at) => (&input[..at], &input[at + "\n## Transcript\n".len()..]),
-        None => ("", input),
-    };
+    let (head, transcript) = cut_head(input);
     let room = max.saturating_sub(head.chars().count() + 64).max(max / 4);
+    // Even parts: a last part of two minutes would get notes as long as the others.
+    let total = transcript.chars().count();
+    let target = total / total.div_ceil((room * 19 / 20).max(1)).max(1);
     let mut chunks: Vec<String> = vec![String::new()];
+    let mut size = 0; // of the last chunk, in characters
     for para in transcript.split("\n\n").filter(|p| !p.trim().is_empty()) {
         // A paragraph longer than a part is cut between sentences (it does not happen in a real
         // meeting: a turn is joined from lines of a few seconds each).
@@ -716,15 +851,18 @@ pub fn split_meeting(input: &str, max: usize) -> Vec<String> {
             pieces = cut_long(para, room);
         }
         for piece in pieces {
-            let cur = chunks.last_mut().expect("one chunk");
-            if !cur.is_empty() && cur.chars().count() + piece.chars().count() + 2 > room {
+            let n = piece.chars().count();
+            if size > 0 && (size >= target || size + n + 2 > room) {
                 chunks.push(String::new());
+                size = 0;
             }
             let cur = chunks.last_mut().expect("one chunk");
-            if !cur.is_empty() {
+            if size > 0 {
                 cur.push_str("\n\n");
+                size += 2;
             }
             cur.push_str(&piece);
+            size += n;
         }
     }
     let n = chunks.len();
@@ -745,6 +883,53 @@ fn cut_long(text: &str, room: usize) -> Vec<String> {
         cur.push_str(word);
     }
     out
+}
+
+/// The time in NOTES_PROMPT's example: the 4B model sometimes copies it. It goes when the
+/// transcript has no such time.
+const EXAMPLE_TIME: &str = " (31:05)";
+
+fn without_example_time(notes: &str, input: &str) -> String {
+    if input.contains(EXAMPLE_TIME) {
+        notes.to_string()
+    } else {
+        notes.replace(EXAMPLE_TIME, "")
+    }
+}
+
+/// A line as `looping` and `without_repeats` compare it: without its times, in lower case ("- Ana
+/// calls Acme (40:05)" and "(40:06)" are the same point).
+fn point(line: &str) -> String {
+    static TIME: OnceLock<regex::Regex> = OnceLock::new();
+    let re = TIME.get_or_init(|| regex::Regex::new(r"\(\d{1,2}:\d{2}[\d:,;\s–-]*\)").expect("time"));
+    re.replace_all(line, "").trim().trim_end_matches('.').trim_end().to_lowercase()
+}
+
+/// A bullet that says the same as an earlier one in its section goes, with its sub-bullets; also
+/// a sub-bullet said twice under its bullet.
+pub fn without_repeats(md: &str) -> String {
+    let (mut bullets, mut subs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let mut dropped = false; // the bullet we are in
+    let mut out: Vec<&str> = Vec::new();
+    for line in md.lines() {
+        let t = line.trim_start();
+        let indented = t.len() < line.len();
+        let bullet = ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m));
+        if bullet && !indented {
+            subs.clear();
+            dropped = !bullets.insert(point(line));
+        } else if t.is_empty() || !indented {
+            dropped = false;
+        }
+        if line.starts_with('#') {
+            bullets.clear();
+        }
+        if dropped || (bullet && indented && !subs.insert(point(line))) {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
 }
 
 /// Your notes guide the notes and are never pasted in, but a small model still copies some: a
@@ -1168,8 +1353,10 @@ fn read_events(reader: impl BufRead, on_text: &mut dyn FnMut(&str), on_thinking:
     let mut text = String::new();
     let mut plain = String::new();
     let mut event: Vec<String> = Vec::new(); // the data lines of one event
+    let mut checked = 0; // the text that `looping` has seen
     let mut cut = false;
     let mut done = false;
+    let mut looped = false;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     // One event: its data lines joined with "\n" (SSE allows a value over several lines).
     let mut dispatch = |data: &str, text: &mut String, cut: &mut bool| -> anyhow::Result<bool> {
@@ -1210,6 +1397,18 @@ fn read_events(reader: impl BufRead, on_text: &mut dyn FnMut(&str), on_thinking:
                 break;
             }
             event.clear();
+            // A model that repeats itself does not stop before its limit. The end of this read
+            // closes the connection, and that stops the server.
+            if text.len() > checked {
+                let fresh = checked;
+                checked = text.len();
+                if let Some(at) = looping(&text, fresh) {
+                    text.truncate(at);
+                    looped = true;
+                    done = true;
+                    break;
+                }
+            }
         } else if let Some(data) = line.strip_prefix("data:") {
             event.push(data.strip_prefix(' ').unwrap_or(data).to_string());
         } else if line.starts_with(':') || line.starts_with("event:") || line.starts_with("id:") || line.starts_with("retry:") {
@@ -1232,7 +1431,10 @@ fn read_events(reader: impl BufRead, on_text: &mut dyn FnMut(&str), on_thinking:
         !(cut && text.trim().is_empty()),
         "the model reached its length limit before it wrote anything (a reasoning model can think that long). Try again, or choose another model."
     );
-    if cut {
+    if looped {
+        text = text.trim_end().to_string();
+        text.push_str(LOOP_NOTE);
+    } else if cut {
         text.push_str(CUT_NOTE);
     }
     on_text(&text);
@@ -1241,6 +1443,59 @@ fn read_events(reader: impl BufRead, on_text: &mut dyn FnMut(&str), on_thinking:
 
 /// Added after an answer that the model stopped at `max_tokens`.
 const CUT_NOTE: &str = "\n\n_(The model stopped at its length limit: the end may be missing.)_";
+
+/// Added after an answer that was stopped because the model repeated itself.
+const LOOP_NOTE: &str = "\n\n_(The model repeated itself and was stopped: some points may be missing.)_";
+
+/// The text, and the note that says why the model was stopped ("" = it ended by itself).
+fn split_note(text: &str) -> (&str, &'static str) {
+    [CUT_NOTE, LOOP_NOTE].into_iter().find_map(|n| text.strip_suffix(n).map(|t| (t, n))).unwrap_or((text, ""))
+}
+
+/// This many lines one after the other that were all written before: a loop (of one line, or of
+/// a group of lines).
+const LOOP_LINES: usize = 5;
+
+/// Where a model began to repeat itself (the byte at which to cut), or None. `fresh`: the text
+/// before this byte was checked already. The last line counts only when it is complete.
+fn looping(text: &str, fresh: usize) -> Option<usize> {
+    if text.contains("<think>") && !text.contains("</think>") {
+        return None; // a reasoning model goes over its points again; this text is not shown
+    }
+    if text[fresh..].contains('\n') {
+        let mut seen = std::collections::HashSet::new();
+        let (mut at, mut run, mut start) = (0, 0, 0);
+        for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+            // Blank lines and a table's "|---|" say nothing.
+            if line.chars().any(char::is_alphanumeric) {
+                if seen.insert(point(line)) {
+                    run = 0;
+                } else {
+                    start = if run == 0 { at } else { start };
+                    run += 1;
+                    if run >= LOOP_LINES {
+                        return Some(start);
+                    }
+                }
+            }
+            at += line.len();
+        }
+    }
+    // The same words again and again in one line that never ends.
+    let from = text.rfind('\n').map_or(0, |i| i + 1);
+    let line = &text[from..];
+    if line.len() < 600 {
+        return None;
+    }
+    let tail: Vec<(usize, char)> = line.char_indices().rev().take(40).collect();
+    let needle = &line[tail.last()?.0..];
+    if !needle.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let mut hits = line.match_indices(needle);
+    let first = hits.next()?.0;
+    (hits.count() + 1 >= 8).then_some(from + first + needle.len())
+}
 
 /// Some models (and servers) put their reasoning in <think>…</think> before the answer.
 fn strip_thinking(text: &str) -> String {
@@ -1305,6 +1560,163 @@ mod tests {
         let giant = format!("# T\n\n## Transcript\n\n**Me** (00:00): {}", "longword ".repeat(5000));
         let parts = split_meeting(&giant, 10_000);
         assert!(parts.len() >= 5 && parts.iter().all(|p| p.chars().count() <= 10_000));
+    }
+
+    #[test]
+    fn the_parts_are_even_and_a_part_can_be_cut_again() {
+        let mut input = String::from("# T\n\n1 h\n\n## Transcript\n\n");
+        for i in 0..105 {
+            input += &format!("**Me** ({:02}:{:02}): {}\n\n", i / 60, i % 60, "word ".repeat(40));
+        }
+        let parts = split_meeting(&input, 10_000); // 22,000 characters: not 10,000 + 10,000 + 2,000
+        let sizes: Vec<usize> = parts.iter().map(|p| p.chars().count()).collect();
+        assert_eq!(parts.len(), 3, "{sizes:?}");
+        assert!(sizes.iter().all(|s| (6_500..8_500).contains(s)), "{sizes:?}");
+        let halves = split_meeting(&parts[1], sizes[1] * 3 / 5);
+        assert_eq!(halves.len(), 2);
+        assert!(halves.iter().all(|h| h.starts_with("# T\n\n1 h\n") && h.matches("## Transcript").count() == 1), "{}", halves[0]);
+        assert_eq!(halves.iter().map(|h| h.matches("**Me**").count()).sum::<usize>(), parts[1].matches("**Me**").count());
+    }
+
+    #[test]
+    fn a_loop_is_found_and_cut_at_its_start() {
+        let find = |t: &str| looping(t, 0).map(|at| t[..at].to_string());
+        // One bullet with a time that creeps on, as the 4B model wrote it.
+        let good = "## Tema\n- Uno distinto (39:16)\n- Se revisa el ticket (40:05).\n";
+        let mut t = String::from(good);
+        for i in 0..4 {
+            t += &format!("- Se revisa el ticket (40:0{}).\n", 5 + i);
+            assert_eq!(find(&t), None, "{i} repeats are not a loop yet");
+        }
+        t += "- Se revisa el ticket (40:09).\n";
+        assert_eq!(find(&t).as_deref(), Some(good));
+        // A group of lines.
+        let group = "## A\n- one (00:01)\n- two (00:02)\n\n## B\n- three (00:03)\n";
+        assert_eq!(find(&format!("{group}{group}")).as_deref(), Some(group));
+        // Not a loop: a table, short answers with other lines between them, a line not complete.
+        assert_eq!(find("| a | b |\n|---|---|\n|---|---|\n|---|---|\n|---|---|\n|---|---|\n|---|---|\n"), None);
+        let owners: String = (0..9).map(|i| format!("- Task {i}\n  - Owner: Ana\n")).collect();
+        assert_eq!(find(&owners), None);
+        // One line without an end; a reasoning model's thoughts are left alone.
+        let endless = format!("- Él dice{}", " que sí, que lo hará mañana,".repeat(40));
+        let cut = find(&endless).unwrap();
+        assert!(cut.len() < 100, "{cut}");
+        assert_eq!(find(&format!("<think>{}", "Need a task. Good.\n".repeat(20))), None);
+        assert_eq!(find(&"Una frase larga y normal, con palabras distintas cada vez. ".chars().chain((0..300).map(|i| char::from(b'a' + (i * i % 23) as u8))).collect::<String>()), None);
+    }
+
+    #[test]
+    fn a_looping_stream_is_stopped_and_says_so() {
+        let line = |t: &str| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}));
+        let sse = line("## A\n- one (00:01)\n") + &line("- two (00:02)\n").repeat(500);
+        let mut read = std::io::Cursor::new(sse.clone());
+        let text = read_stream(&mut read, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(text, format!("## A\n- one (00:01)\n- two (00:02){LOOP_NOTE}"));
+        assert!((read.position() as usize) < sse.len() / 10, "the rest is not read");
+    }
+
+    #[test]
+    fn repeated_points_and_the_example_time_go() {
+        let md = "## A\n- one (00:01)\n  - why\n  - why\n- One (00:09).\n  - because\n- two\n\n## B\n- one (05:00)\n  - why";
+        assert_eq!(without_repeats(md), "## A\n- one (00:01)\n  - why\n- two\n\n## B\n- one (05:00)\n  - why");
+        assert!(NOTES_PROMPT.contains(EXAMPLE_TIME));
+        assert_eq!(without_example_time("- a (31:05)\n- b (02:00)", "**Me** (02:00): b"), "- a\n- b (02:00)");
+        assert_eq!(without_example_time("- a (31:05)", "**Me** (31:05): a"), "- a (31:05)");
+    }
+
+    #[test]
+    fn the_parts_notes_are_joined_by_title() {
+        let parts = ["## Launch\n- a (00:10)\n\n## Team\n- b (05:00)\n".to_string(), "Intro\n\n## launch\n- c (30:00)\n\n## Price\n- d (31:00)".to_string()];
+        assert_eq!(join_parts(&parts), "## Launch\n- a (00:10)\n- c (30:00)\n\n## Team\n- b (05:00)\n\nIntro\n\n## Price\n- d (31:00)");
+        assert_eq!(join_parts(&[]), "");
+    }
+
+    #[test]
+    fn the_reminder_follows_the_language_and_the_instruction() {
+        let r = reminder(&spec("Spanish"));
+        assert!(r.contains("the meeting notes in Spanish, with the rules above"), "{r}");
+        let r = reminder(&NotesSpec { lang: "Spanish".into(), instruction: "in English".into(), ..Default::default() });
+        assert!(!r.contains("Spanish") && r.ends_with("\"in English\""), "{r}");
+        let r = reminder(&NotesSpec { lang: "Spanish".into(), prompt: "Three sentences.".into(), ..Default::default() });
+        assert!(r.contains("the instructions at the start ask for in Spanish") && !r.contains("## "), "{r}");
+    }
+
+    fn sse(text: &str) -> (u16, &'static str, String) {
+        (200, "text/event-stream", format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": text}}]})))
+    }
+
+    fn long_meeting() -> String {
+        let turns: String = (0..90).map(|i| format!("**Me** ({:02}:{:02}): {}\n\n", i / 2, i % 2 * 30, "palabra ".repeat(45))).collect();
+        format!("# T\n\n45 min\n\n## Transcript\n\n{turns}") // 34,000 characters
+    }
+
+    #[test]
+    fn a_local_model_gets_parts_and_a_part_that_looped_is_written_in_halves() {
+        let looped = format!("## A\n- a (01:00)\n{}", "- b (02:00)\n".repeat(50));
+        let (url, got) = scripted_server(vec![sse(&looped), sse("## A\n- a (01:00)"), sse("## B\n- b (12:00)"), sse("## a\n- c (30:00)")]);
+        let mut seen = Vec::new();
+        let text = write_notes(&server("custom", url, "m", ""), &long_meeting(), &spec("Spanish"), &mut |_, _, _| {}, &mut |t| seen.push(t.to_string()), &AtomicBool::new(false)).unwrap();
+        assert_eq!(text, "## A\n- a (01:00)\n- c (30:00)\n\n## B\n- b (12:00)");
+        assert!(seen.iter().any(|t| t.starts_with("## A\n- a (01:00)\n\n## B\n- b (12:00)\n\n_Part 2 of 2…_")), "{seen:?}");
+        let sent: Vec<String> = got.join().unwrap().iter().map(|r| body_of(r)["messages"][1]["content"].as_str().unwrap().to_string()).collect();
+        assert_eq!(sent.len(), 4, "no merge pass");
+        assert!(sent.iter().all(|s| s.contains("\n---\nThat was the whole transcript.")));
+        assert!(sent[0].contains("(part 1 of 2)") && sent[1].contains("(part 1 of 2)") && sent[2].contains("(part 2 of 2)"));
+        assert!(sent[1].len() < sent[0].len() * 2 / 3);
+        assert_eq!(sent[1].matches("**Me**").count() + sent[2].matches("**Me**").count(), sent[0].matches("**Me**").count());
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_cut_is_not_written_for_ever() {
+        let turns = "**Me** (00:01): palabra palabra\n\n".repeat(250); // 8,000 characters
+        let input = format!("# T\n\n## Notes\n\n{}\n\n## Transcript\n\n{turns}", "nota ".repeat(16_000));
+        let (url, got) = scripted_server(vec![sse(&"- b (02:00)\n".repeat(50))]);
+        let text = write_notes(&server("custom", url, "m", ""), &input, &spec("Spanish"), &mut |_, _, _| {}, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(text, format!("- b (02:00){LOOP_NOTE}"));
+        assert_eq!(got.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cloud_model_reads_the_same_meeting_in_one_pass_without_the_reminder() {
+        let (url, got) = scripted_server(vec![sse("## A\n- a (01:00)")]);
+        write_notes(&server("openrouter", url, "m", "k"), &long_meeting(), &spec("Spanish"), &mut |_, _, _| {}, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(body_of(&got.join().unwrap()[0])["messages"][1]["content"], long_meeting());
+    }
+
+    #[test]
+    fn your_own_instructions_get_a_merge_pass_and_a_broken_one_is_not_used() {
+        let own = NotesSpec { prompt: "Three bullets.".into(), ..spec("Spanish") };
+        let (url, got) = scripted_server(vec![sse("- a"), sse("- b"), sse("- a and b")]);
+        let write = |url| write_notes(&server("custom", url, "m", ""), &long_meeting(), &own, &mut |_, _, _| {}, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(write(url), "- a and b");
+        assert!(got.join().unwrap()[2].contains("Those were the notes of all the parts."));
+        let (url, got) = scripted_server(vec![sse("- a"), sse("- b"), sse(&"- a\n".repeat(50))]);
+        assert_eq!(write(url), "- a\n\n- b");
+        got.join().unwrap();
+    }
+
+    /// Your own saved meetings, with the built-in model: prints numbers, not the notes.
+    /// LOWKEY_MEETINGS=m-1,m-2 cargo test --lib real_meetings -- --ignored --nocapture
+    /// (LOWKEY_MODEL: another built-in model; LOWKEY_OUT: a folder for the notes.)
+    #[test]
+    #[ignore]
+    fn real_meetings_do_not_loop() {
+        let model = std::env::var("LOWKEY_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
+        for id in std::env::var("LOWKEY_MEETINGS").expect("LOWKEY_MEETINGS").split(',') {
+            let m = crate::meeting::load_in(&crate::meeting::dir(), id).unwrap();
+            let lang = language_of(&m.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "));
+            let s = NotesSpec { mine: m.notes.clone(), ..spec(lang) };
+            let t = Instant::now();
+            let text = write_notes(&Engine::Builtin { gpu: true, model: model.clone() }, &crate::meeting::model_input(&m), &s, &mut |_, _, _| {}, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+            let last = text.lines().filter_map(first_time).max().unwrap_or(0);
+            let (sections, bullets) = (text.lines().filter(|l| l.starts_with("## ")).count(), text.lines().filter(|l| l.starts_with("- ")).count());
+            eprintln!("{id}: {:.0} min, {:.0} s, {sections} sections, {bullets} bullets, the last at {} min, stopped: {:?}", m.duration / 60.0, t.elapsed().as_secs_f64(), last / 60, split_note(&text).1);
+            assert!(split_note(&text).1.is_empty());
+            if let Ok(dir) = std::env::var("LOWKEY_OUT") {
+                std::fs::write(Path::new(&dir).join(format!("{id}.md")), text).unwrap();
+            }
+        }
+        stop_builtin();
     }
 
     #[test]

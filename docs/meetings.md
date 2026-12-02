@@ -221,6 +221,21 @@ models wrote English notes for a Spanish meeting (bench/summary/results.md).
 - The text streams into the meeting while it is written. **Cancel** works at every step: the
   download (the partial file stays and resumes), the start, the model's reading, the writing.
   One job at a time; deleting the meeting cancels its job. Notes cut at the length limit say so.
+- **Long meetings** (bench/summary/results.md, "Loops in long meetings"). The built-in model and
+  your own server get the transcript in even parts of at most 20,000 characters
+  (`LOCAL_PART_CHARS`, about 25 minutes), each with the title and your notes, and a short reminder
+  of the instructions after the transcript (`llm::reminder`): with an hour of transcript after
+  them, the 4B model forgot the instructions, retold the meeting line by line or wrote one bullet
+  up to the token limit. The parts' notes are joined by code (`join_parts`: sections with the same
+  title become one). Your own instructions, or an instruction for one rewrite, get a merge pass by
+  the model, since they can ask for something of the whole meeting; a merge that loops or is cut
+  is not used. A cloud model gets parts of 150,000 characters, the merge pass and no reminder.
+- **A loop is stopped** (`llm::looping`, for every engine, also in the chats): five lines one after
+  the other that were all written before (their times do not count), or the same words again and
+  again in one line. The text is cut where the repeats began. With a local model, a part that
+  looped or ran into the length limit is written again in two halves, and those in halves again
+  (until about 5,000 characters); notes that still lost something say so at the end. Then
+  `without_repeats` drops a bullet said twice in its section.
 - The model reads the title, the length, your notes and the transcript, but not the date (the
   app does not always know your time zone, and a wrong date would end up in the notes).
 - **Automatic**: when a meeting stops (`ai_auto`, on by default). The first time, the built-in
