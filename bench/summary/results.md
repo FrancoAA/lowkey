@@ -127,6 +127,42 @@ the `run4/prompt.txt` prompt, the same six meetings as "Time order". The KV cach
   q8_0 all the same, for the memory (about 4.4 GB in all, not 5.4 GB): a choice, not a free gain.
   q4_0 is out: a wrong owner and a loop.
 
+## Loops in long meetings (2026-12-02)
+
+The problem: 4 of 35 recorded meetings (49 to 71 minutes) had notes with the same bullet up to 40
+times ("… (40:05)", "… (40:06)"), up to the token limit. Run again, the same meeting gave another
+failure with the same cause: one section with 120 to 130 bullets, a copy of the transcript line by
+line, and nothing about the last 25 minutes. Qwen3.5 4B, GPU, temperature 0, KV cache q8_0. The
+meetings are private and not in the repository; the numbers are counted by a script. "Gaps": the
+5-minute ranges with speech and no bullet.
+
+| What | Result |
+|---|---|
+| The app until now | of two of the four, both ran into the limit: 111 repeated bullets of 123; a line by line copy of 129 bullets |
+| A sampler penalty (DRY 0.8, allowed length 8) | no exact repeats, but these two copied the transcript line by line up to the limit: it hides the loop, it does not fix the notes |
+| Parts of 15,000 characters, the same prompt | one part of three still looped up to the limit (119 repeats) |
+| **A reminder after the transcript** (`llm::reminder`) | no loop in seven meetings, 464-1,692 tokens; but with over an hour of meeting the model stopped early (gaps up to the last 25 minutes) |
+| A longer reminder with counts ("4 to 10 sections, 2 to 7 bullets") | as good against loops, but on the bench meeting the Acme call lost its owner (**Me**) |
+| **The reminder, and parts of 20,000 characters** | no loop, and the end of the meeting is there |
+
+Joining the parts (three meetings):
+
+- A merge pass by the model: the same sections and bullets came back (41 of 41, 52 of 52), for 70 s.
+- The earlier titles given to the next part: all the points went in 2 sections in one meeting.
+- **By code** (sections with the same title become one): the titles of the parts were all different
+  in the three meetings. The app does this.
+
+The app's code (`real_meetings_do_not_loop` in llm.rs) on the four meetings and four more of 44 to
+77 minutes: 108 to 150 s each, 41 to 72 bullets in 6 to 14 sections, no repeats in a section, none
+cut, the last bullet in the last minutes of the talk. Gaps: one meeting, 10 to 20 min; before, four
+of the eight had some (one of them had no times at all). One part went wrong and was written again
+in halves. The bench meeting keeps its five owners; the model copied the prompt's example time
+(31:05) once, so the app drops it when the transcript does not have it.
+
+The others, on the worst of the four meetings: Gemma 4 E4B good (77 bullets, 11 sections, no loop).
+Qwen3.5 2B looped also in the smallest parts; the notes end with a line that says so. On the
+71-minute meeting the 2B model did not loop, but it wrote no times, so its points are not sorted.
+
 ## Cloud models (OpenRouter, 2026-11-11)
 
 `cloud.py`: the app's instructions (notes by topic, a time on each point), no temperature (the

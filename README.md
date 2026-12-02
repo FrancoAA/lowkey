@@ -298,8 +298,9 @@ Record a call or a talk, as text next to your notes (Linux for now). No bot join
   **⋯ → Write the summary again…** writes them again, with an optional instruction for this time
   only ("shorter", "in English", "only the decisions"; it changes the form, never the facts). The
   new notes replace the old ones only when they are complete, so a failed or cancelled try keeps
-  them. A meeting over about four hours is written in parts (up to about twelve hours), and the
-  parts' notes are merged. They are a draft, and
+  them. A long meeting is written in parts (about 25 minutes each with the built-in model or your
+  own server, about four hours with a cloud provider; up to about twelve hours in all), and the
+  parts' notes are joined. A model that starts to repeat itself is stopped. They are a draft, and
   Copy/Export include them. **Instructions for the notes** (Settings → Meetings → Notes) shows
   what the model is told: change it to try other notes, and **Restore the original** brings
   back the app's instructions. `{language}` becomes the meeting's language (when the text does
