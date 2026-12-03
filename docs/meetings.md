@@ -67,9 +67,9 @@ macOS and Windows, a prompt when a call starts, and questions over past meetings
   them): **Transcript**, **My notes** and **Summary** (the AI notes; the file, the export and
   the AI agents still say "AI notes"). It opens on the summary, or on the transcript while it
   records. **My notes** is a plain text box saved as you type (`meeting_update` with `notes`);
-  the summary is written with it (see AI notes). The foot says "Saved on this computer", the
-  length and which model wrote the summary; its **Ask about this meeting** button (Ctrl+J)
-  opens the questions on the right (300–380 px). A wide meeting (1100 px or more inside it, as
+  the summary is written with it (see AI notes). The foot says which model wrote the summary
+  or, while one is written, what it does, with **Cancel** next to it. Its **Ask about this
+  meeting** button (Ctrl+J) opens the questions on the right (300–380 px). A wide meeting (1100 px or more inside it, as
   on a full-HD screen) opens them by itself. Open or closed is kept on this computer for every
   meeting, one choice for a wide meeting and one for a narrow one: closed on a wide meeting,
   they stay closed there. Each pane scrolls on its own; under 720 px one above the other. While it

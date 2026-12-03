@@ -570,16 +570,21 @@ mark { background: color-mix(in srgb, var(--tint) 22%, transparent); color: inhe
 .meeting-audio { width: 100%; max-width: 560px; height: 36px; border-radius: 8px; }
 .danger { color: var(--destructive); }
 .danger:hover { background: color-mix(in srgb, var(--destructive) 10%, transparent); }
-/* The foot: where it is saved, how long, and the button that opens the questions. */
+/* The foot: who wrote the summary (or the summary at work, with its Cancel), and the button that
+   opens the questions. */
 .meeting-foot {
   flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: var(--foot-h);
   position: relative; padding: 0;
 }
 /* Its line runs across the whole page (past the meeting's own width), to meet the sidebar's. */
 .meeting-foot::before { content: ""; position: absolute; top: 0; left: -100vw; right: -100vw; height: 1px; background: var(--border); }
-.foot-note { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted-foreground); min-width: 0; }
-.foot-note > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.foot-note .icon { width: 13px; height: 13px; flex: none; }
+.foot-note { font-size: 12.5px; color: var(--muted-foreground); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.foot-status { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--muted-foreground); }
+.foot-status .progress-track { flex: none; width: 120px; }
+/* Narrow: the text says how far (a percent), so the bar goes and the text keeps the room. */
+@container (max-width: 560px) { .foot-status .progress-track { display: none; } }
+.foot-status .btn { flex: none; margin-left: 4px; color: var(--foreground); }
+.meeting-foot .ask-toggle { flex: none; margin-left: auto; }
 .ask-toggle .side-kbd { margin-left: 2px; }
 .ask-toggle[aria-expanded="true"] { background: var(--accent); }
 

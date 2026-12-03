@@ -14,6 +14,13 @@ describe("markdown", () => {
     expect(el.querySelector("img")).toBeNull();
     expect(items[1].textContent).toBe("<img src=x onerror=alert(1)>");
   });
+
+  it("shows the app's own remarks in italics, and keeps other underscores", () => {
+    const el = document.createElement("div");
+    renderMarkdown(el, "_Part 1 of 2…_\n\nthe file_name_here stays");
+    expect(el.querySelector("em")?.textContent).toBe("Part 1 of 2…");
+    expect(el.textContent).toBe("Part 1 of 2…the file_name_here stays");
+  });
 });
 
 describe("search marks", () => {

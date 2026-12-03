@@ -20,6 +20,8 @@ function spinner(): HTMLElement {
   const s = document.createElement("span");
   s.className = "spinner";
   s.setAttribute("aria-hidden", "true");
+  // Drawn again with each event, it goes on from where the one before it was (a turn: 750 ms).
+  s.style.animationDelay = `-${Math.round(performance.now() % 750)}ms`;
   return s;
 }
 
@@ -178,18 +180,18 @@ export function initMeetings(backend: Backend, ui: MeetingsUi): { refreshExport(
   const chatToggle = $<HTMLButtonElement>("chat-toggle");
   const chatClose = $<HTMLButtonElement>("chat-close");
   const chatPane = $<HTMLElement>("chat-pane");
-  const footText = $<HTMLElement>("meeting-foot-text");
   const notesPanel = $<HTMLDivElement>("notes-panel");
   const transcriptPanel = $<HTMLDivElement>("transcript-panel");
-  /** The model and what to do with the summary: in the foot, next to "Saved on this computer". */
-  const aiMeta = footText;
+  /** In the foot: the model and what to do with the summary, or the job at work. */
+  const aiMeta = $<HTMLElement>("meeting-foot-text");
+  const aiStatus = $<HTMLDivElement>("summary-status");
+  const aiStatusText = $<HTMLElement>("summary-status-text");
   const aiWrite = $<HTMLButtonElement>("ai-write");
   const copyNotes = $<HTMLButtonElement>("copy-notes");
   const copyTranscript = $<HTMLButtonElement>("copy-transcript");
   const aiCancel = $<HTMLButtonElement>("ai-cancel");
   const aiProgress = $<HTMLDivElement>("ai-progress");
   const aiProgressFill = $<HTMLDivElement>("ai-progress-fill");
-  const aiProgressText = $<HTMLElement>("ai-progress-text");
   const aiBody = $<HTMLDivElement>("ai-body");
   const aiError = $<HTMLElement>("ai-error");
   const chatLog = $<HTMLDivElement>("chat-log");
@@ -1201,8 +1203,8 @@ export function initMeetings(backend: Backend, ui: MeetingsUi): { refreshExport(
     if (!shown) return;
     if (isLive()) {
       // The same place as later: the notes come here when the recording stops.
-      aiWrite.hidden = aiCancel.hidden = aiProgress.hidden = aiError.hidden = true;
-      aiMeta.textContent = "Saved on this computer as it records";
+      aiWrite.hidden = aiStatus.hidden = aiError.hidden = true;
+      aiMeta.textContent = "";
       drawn = null;
       aiBody.replaceChildren("The summary is written here when the recording stops: one section for each topic, with its decisions and tasks. Write what matters to you in My notes: the summary follows it.");
       aiBody.classList.add("ai-empty");
@@ -1222,12 +1224,13 @@ export function initMeetings(backend: Backend, ui: MeetingsUi): { refreshExport(
     rewriteBtn.disabled = aiRunning() || chatRunning() || voicesWorking.has(shown.id) || (!shown.lines.length && !shown.notes?.trim());
     aiWrite.disabled = aiRunning() || chatRunning() || voicesWorking.has(shown.id); // at work for something else, or the speakers come first
     if (voicesWorking.has(shown.id)) aiWrite.title = "Wait until the voices are told apart: then the notes have the speakers";
-    aiCancel.hidden = !running;
-    aiProgress.hidden = !running || mine!.state === "writing";
+    // The same elements for the whole job: its spinner does not start again with each word.
+    aiStatus.hidden = !running;
+    aiMeta.hidden = running;
     if (running) {
-      aiProgress.classList.toggle("indeterminate", mine!.state !== "downloading");
-      aiProgressFill.style.width = mine!.state === "downloading" ? `${Math.max(2, Math.round(mine!.progress * 100))}%` : "30%";
-      aiProgressText.textContent = mine!.detail;
+      aiStatusText.textContent = mine!.state === "writing" ? "Writing the summary…" : mine!.detail;
+      aiProgress.hidden = mine!.state !== "downloading";
+      aiProgressFill.style.width = `${Math.max(2, Math.round(mine!.progress * 100))}%`;
     }
     aiError.hidden = !(mine && mine.state === "error");
     aiError.textContent = mine && mine.state === "error" ? mine.detail : "";
@@ -1244,7 +1247,7 @@ export function initMeetings(backend: Backend, ui: MeetingsUi): { refreshExport(
       aiBody.classList.remove("ai-empty");
     } else if (running) {
       drawn = null;
-      aiBody.replaceChildren(skeleton("The summary is being written."));
+      if (!aiBody.querySelector(":scope > .skeleton")) aiBody.replaceChildren(skeleton("The summary is being written."));
       aiBody.classList.remove("ai-empty");
     } else {
       drawn = null;
@@ -1252,9 +1255,7 @@ export function initMeetings(backend: Backend, ui: MeetingsUi): { refreshExport(
       aiBody.classList.add("ai-empty");
     }
     const check = linked ? "click a point to see where it was said" : "check it against the transcript";
-    const length = minutes(shown.duration);
-    if (running && mine!.state === "writing") aiMeta.replaceChildren(spinner(), "Writing the summary…");
-    else aiMeta.textContent = shown.ai_notes && !running ? `Saved on this computer · ${length} · Summary by ${shown.ai_model || "AI"}: a draft, ${check}` : `Saved on this computer · ${length}`;
+    aiMeta.textContent = shown.ai_notes ? `Summary by ${shown.ai_model || "AI"}: a draft, ${check}` : "";
     renderCopy();
   }
 

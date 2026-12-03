@@ -292,14 +292,9 @@
                   <span id="meeting-pending" class="pending"></span>
                   <div class="actions">
                     <button id="ai-write" type="button" class="btn btn-outline btn-sm">Write the summary</button>
-                    <button id="ai-cancel" type="button" class="btn btn-ghost btn-sm" hidden>Cancel</button>
                   </div>
                 </div>
-                <!-- The notes job's progress and error: seen from every tab (Cancel is in the head). -->
-                <div id="ai-progress" class="progress" hidden>
-                  <div class="progress-track"><div id="ai-progress-fill" class="progress-fill"></div></div>
-                  <div class="progress-label"><span class="spinner" aria-hidden="true"></span><span id="ai-progress-text" class="progress-text"></span></div>
-                </div>
+                <!-- The notes job's error: seen from every tab (its progress and Cancel are in the foot). -->
                 <p id="ai-error" class="ai-error" role="alert" hidden></p>
                 <div id="notes-panel" class="notes-panel" role="tabpanel" aria-labelledby="tab-notes" tabindex="0">
                   <div id="ai-body" class="ai-body" aria-live="off"></div>
@@ -335,10 +330,14 @@
               </aside>
             </div>
             <footer class="meeting-foot">
-              <span class="foot-note">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
-                <span id="meeting-foot-text">Saved on this computer</span>
-              </span>
+              <span id="meeting-foot-text" class="foot-note"></span>
+              <!-- The notes job at work: what it does, how far a download is, and Cancel. -->
+              <div id="summary-status" class="foot-status" hidden>
+                <span class="spinner" aria-hidden="true"></span>
+                <span id="summary-status-text" class="foot-note"></span>
+                <div id="ai-progress" class="progress-track" hidden><div id="ai-progress-fill" class="progress-fill"></div></div>
+                <button id="ai-cancel" type="button" class="btn btn-outline btn-sm" aria-label="Cancel the summary">Cancel</button>
+              </div>
               <button id="chat-toggle" type="button" class="btn btn-outline btn-sm ask-toggle" aria-expanded="false" aria-controls="chat-pane" aria-keyshortcuts="Control+J" title="Ask about this meeting (Ctrl+J)">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" /></svg>
                 Ask about this meeting
