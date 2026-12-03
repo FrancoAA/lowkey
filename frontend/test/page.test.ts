@@ -74,6 +74,24 @@ describe("the window", () => {
     expect($("meeting-body").hasAttribute("data-chat")).toBe(false);
   });
 
+  it("Write the summary: the foot shows it at work, with one spinner and Cancel next to it", async () => {
+    const item = [...document.querySelectorAll<HTMLButtonElement>(".meeting-item-open")].find((b) => b.textContent?.includes("Acme"))!; // no summary yet
+    item.click();
+    await until(() => visible($("meeting-view")));
+    $("tab-notes").click(); // Write the summary is on the Summary tab
+    await until(() => visible($("ai-write")));
+    $("ai-write").click();
+    await until(() => visible($("summary-status")) && !!$("ai-body").textContent?.includes("Part 1"));
+    const spin = $("summary-status").querySelector(".spinner");
+    expect($("summary-status").contains($("ai-cancel"))).toBe(true);
+    expect($("summary-status-text").textContent).toBe("Writing the summary…");
+    expect($("ai-body").querySelector("em")?.textContent).toBe("Part 1 of 2…"); // not "_Part 1 of 2…_"
+    await settle(120); // more words: the same spinner goes on turning
+    expect($("summary-status").querySelector(".spinner")).toBe(spin);
+    await until(() => !visible($("summary-status")));
+    expect($("meeting-foot-text").textContent).toBe("Summary by Qwen3.5 4B: a draft, click a point to see where it was said");
+  });
+
   it("Ctrl+K searches the meetings", async () => {
     key("k", { ctrlKey: true });
     await until(() => visible($("meetings-home")));

@@ -1,6 +1,7 @@
 /**
  * The small part of Markdown that the notes and answers use: headings, bullet and numbered
- * lists (indented ones go inside the item above them), paragraphs, **bold** and `code`. Built from DOM nodes and text nodes only (never innerHTML):
+ * lists (indented ones go inside the item above them), paragraphs, **bold**, `code` and a whole
+ * line in _italics_ (the app's own remarks). Built from DOM nodes and text nodes only (never innerHTML):
  * whatever the model writes stays text.
  */
 
@@ -69,7 +70,12 @@ export function renderMarkdown(el: HTMLElement, md: string): void {
       } else {
         para.append(document.createElement("br"));
       }
-      inline(para, line.trim());
+      const remark = /^_([^_]+)_$/.exec(line.trim());
+      if (remark) {
+        const em = document.createElement("em");
+        inline(em, remark[1]);
+        para.append(em);
+      } else inline(para, line.trim());
     }
   }
 }

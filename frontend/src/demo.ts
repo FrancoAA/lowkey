@@ -221,7 +221,12 @@ export function demoBackend(): Backend {
       onLive: noop,
       onLevels: noop,
       aiNotes: async (id) => {
-        setTimeout(() => aiListeners.forEach((cb) => cb({ id, state: "done", detail: "Qwen3.5 4B", progress: 1, text: find(id).ai_notes || "## Notes\n- Demo notes (00:05)" })), 300);
+        const text = find(id).ai_notes || "## Notes\n- Demo notes (00:05)";
+        // Some of it at a time, as a model writes.
+        for (let i = 1; i <= 5; i++) {
+          setTimeout(() => aiListeners.forEach((cb) => cb({ id, state: "writing", detail: "Writing…", progress: 0, text: `_Part 1 of 2…_\n\n${text.slice(0, i * 20)}` })), i * 50);
+        }
+        setTimeout(() => aiListeners.forEach((cb) => cb({ id, state: "done", detail: "Qwen3.5 4B", progress: 1, text })), 300);
       },
       aiCancel: none,
       onAiNotes: (cb) => void aiListeners.push(cb),
